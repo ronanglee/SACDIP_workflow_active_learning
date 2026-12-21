@@ -1,6 +1,7 @@
 from ase.io import read, write, Trajectory
 from ase.db import connect
-from shutil import copy
+from shutil import copy, copymode
+import fcntl
 import os, subprocess
 import numpy as np
 import argparse
@@ -200,6 +201,44 @@ def get_processed_al_inds(db):
         except Exception:
             pass
     return processed
+
+
+def append_to_train_set(train_set, db_path):
+    """
+    Add the converged structures of db_path to the shared training set; returns how many.
+
+    Labeling jobs finish independently, so the whole read-modify-write is done under an
+    exclusive lock: without it two jobs ending together corrupt the file or drop labels.
+    The new file is written next to the old one and moved into place, so readers never
+    see a half-written training set. Structures already added from the same database are
+    replaced, so a resubmitted task does not duplicate its labels.
+    """
+    train_set = os.path.realpath(train_set)
+    db_path = str(Path(db_path).resolve())
+    new = []
+    for row in connect(db_path).select([('converged','=','True')]):
+        atoms = row.toatoms()
+        atoms.info['path'] = db_path
+        new.append(atoms)
+
+    tmp = f"{train_set}.tmp"  # only ever touched while holding the lock
+    with open(f"{train_set}.lock", 'a') as lock:
+        # Retry instead of a blocking lock: on this NFS (v3) a blocked waiter can stall
+        # long after the lock is free. Released on close or if the job dies.
+        while True:
+            try:
+                fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, PermissionError):
+                time.sleep(1)
+        train_traj = [a for a in read(train_set, index=':', format='extxyz')
+                      if a.info.get('path') != db_path]
+        write(tmp, train_traj + new, format='extxyz')
+        with open(tmp, 'rb+') as f:
+            os.fsync(f.fileno())
+        copymode(train_set, tmp)
+        os.replace(tmp, train_set)
+    return len(new)
 
 
 def get_arguments(arg_list=None):
@@ -486,14 +525,8 @@ def main(cfg,system_name,**kwargs):
 
     # write to training set
     if args.train_set:
-        # train_traj = Trajectory(args.train_set, mode = 'a')
-        train_traj = read(args.train_set, index = ':')
-        database = connect(os.path.join(system_dir,'dft_structures.db'))
-        for row in database.select([('converged','=','True')]):
-            atom = row.toatoms()
-            atom.info['path'] = str(Path('dft_structures.db').resolve())
-            train_traj.append(atom)
-        write(args.train_set, train_traj)
+        n_added = append_to_train_set(args.train_set, os.path.join(system_dir,'dft_structures.db'))
+        print(f"Added {n_added} converged structures to {args.train_set}")
     
     # Find how many models to train and return to the run directory
     # Load them to the main parameters again to give the opertunity to change the number of MLP doing the labeling step
