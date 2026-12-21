@@ -208,6 +208,60 @@ def foundation_model_name(model_file):
         return stem
 
 
+def member_output_name(train_params, idx, random_seed, as_glob=False):
+    """
+    Output directory name of ensemble member idx (train/iter_<n>/<name>).
+    Used by main() and by last_successful_iteration(), so both agree on the names.
+    as_glob=True returns, for a foundation model, the pattern <model file stem>*_seed<seed> instead of
+    reading the architecture from the model file (loading the model with torch is slow on a login node).
+    """
+    model_type = train_params.get("model", "cpainn")
+    mace_options = dict(train_params.get("mace", {}))
+
+    # A foundation model fixes the architecture, so the [train.ensemble] parameters are ignored.
+    # Members (one per ensemble entry) differ only by seed and are named after the foundation model.
+    foundation_model = mace_options.get("foundation_model") if model_type == "mace" else None
+    if foundation_model:
+        seed = mace_options.get("seed", random_seed + idx)
+        if as_glob:
+            return f"{os.path.splitext(os.path.basename(foundation_model))[0]}*_seed{seed}"
+        return f"{foundation_model_name(foundation_model)}_seed{seed}"
+    if "ensemble" in train_params:
+        return list(train_params["ensemble"].keys())[idx]
+    return train_params.get("output_dir", "model")
+
+
+def last_successful_iteration(main_params):
+    """
+    Highest n for which every ensemble member has a finished model in <run_path>/train/iter_<n>
+    (best_model.model for MACE, best_model.pth for cPaiNN). None if no iteration has finished.
+    MACE writes best_model.model only after mace_run_train has finished, so a crashed or
+    unfinished training does not count.
+    """
+    train_params = main_params["train"]
+    model_type = train_params.get("model", "cpainn")
+    model_file = "best_model.model" if model_type == "mace" else "best_model.pth"
+    n_members = len(train_params["ensemble"]) if "ensemble" in train_params else 1
+    random_seed = main_params["global"]["random_seed"]
+    import glob
+
+    names = [member_output_name(train_params, i, random_seed, as_glob=True) for i in range(n_members)]
+
+    train_dir = os.path.join(main_params["global"]["run_path"], "train")
+    if not os.path.isdir(train_dir):
+        return None
+    iters = sorted(
+        (int(d.split("_", 1)[1]) for d in os.listdir(train_dir)
+         if d.startswith("iter_") and d.split("_", 1)[1].isdigit()),
+        reverse=True,
+    )
+    for n in iters:
+        if all(glob.glob(os.path.join(glob.escape(os.path.join(train_dir, f"iter_{n}")), name, model_file))
+               for name in names):
+            return n
+    return None
+
+
 def train_mace_member(main_params, params, iter_idx, idx, in_cycle):
     """
     Train one MACE ensemble member with mace_run_train.
@@ -262,6 +316,7 @@ def train_mace_member(main_params, params, iter_idx, idx, in_cycle):
 
     # A model that is already there (finished earlier, or copied in from another run) is used as is
     best_model = os.path.join(output_dir, MACE_MODEL_NAME)
+    print('best_model', best_model)
     if os.path.exists(best_model) and params["skip_init_train"]:
         logging.info(f"Found {best_model}, skipping training")
     else:
@@ -303,7 +358,9 @@ def main(cfg, skip_init_train, **kwargs):
     # Creating the iteration folder and create the return parameters for the next iteration (will be updated later with the number of simualtion runs)
     # [global] start_iteration shifts all iteration numbers, so a finished run can be continued:
     # the first train task writes train/iter_<start_iteration> (fine-tuned from iter_<start_iteration-1>)
-    start_iter = main_params["global"].get("start_iteration", 0)
+    # pq_submit.py passes start_iteration as a task argument when [global] restart_from_last = true
+    # (frozen at submission); otherwise it is read from the config
+    start_iter = kwargs.get("start_iteration", main_params["global"].get("start_iteration", 0))
     in_cycle = ITER_KW in kwargs
     if not in_cycle:
         iter_idx = start_iter
@@ -329,21 +386,19 @@ def main(cfg, skip_init_train, **kwargs):
     # Model type: 'cpainn' (default) or 'mace'
     model_type = params.get("model", "cpainn")
 
-    # A foundation model fixes the architecture, so the [train.ensemble] parameters are ignored.
-    # Members (one per ensemble entry) differ only by seed and are named after the foundation model.
+    # Member directory name (see member_output_name: named after the foundation model + seed if one is set,
+    # else after the [train.ensemble] entry)
     foundation_model = params.get("mace", {}).get("foundation_model") if model_type == "mace" else None
-    if foundation_model:
-        seed = params["mace"].get("seed", main_params["global"]["random_seed"] + idx)
-        params["output_dir"] = f"{foundation_model_name(foundation_model)}_seed{seed}"
-    # If ensemble training is used, update the parameters and rename model output
-    elif "ensemble" in params:
+    member_name = member_output_name(params, idx, main_params["global"]["random_seed"])
+    # If ensemble training is used (and no foundation model fixes the architecture), apply the member's parameters
+    if not foundation_model and "ensemble" in params:
         ensemble_keys = list(params["ensemble"].keys())
         if model_type == "mace":
             # For MACE the ensemble entries are mace_run_train options for each member
             params["mace"] = {**params.get("mace", {}), **params["ensemble"][ensemble_keys[idx]]}
         else:
             params.update(params["ensemble"][ensemble_keys[idx]])
-        params["output_dir"] = ensemble_keys[idx]
+    params["output_dir"] = member_name
 
     if model_type == "mace":
         return train_mace_member(main_params, params, iter_idx, idx, in_cycle)

@@ -10,7 +10,8 @@
 run_path = 'sac_ml_opt'    
 random_seed = 3407     
 max_iteration = 20
-start_iteration = 2     # continue a finished run: first task trains train/iter_2 (fine-tuned from iter_1, on the dataset incl. iter_1 labels), then simulate/select/label iter_2, ... Set 0 for a fresh run
+start_iteration = 9      # continue a finished run: first task trains train/iter_2 (fine-tuned from iter_1, on the dataset incl. iter_1 labels), then simulate/select/label iter_2, ... Set 0 for a fresh run
+# restart_from_last = true     # true: ignore start_iteration; pq_submit.py finds the last train/iter_<n> where every member has best_model.model and the first task trains iter_<n+1> (fine-tuned from iter_<n>). Asks before submitting
 workflow_path = '' 
 
 ### 1) Train step ###

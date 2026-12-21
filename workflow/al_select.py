@@ -182,8 +182,9 @@ def main(cfg,system_name,**kwargs):
     # Load all parameters from config file
     with open(cfg, 'r') as f:
         main_params = toml.load(f)
-    # Shift by [global] start_iteration (continuing a finished run)
-    iter_idx += main_params['global'].get('start_iteration', 0)
+    # Shift by [global] start_iteration (continuing a finished run); a start_iteration task argument
+    # (set by pq_submit.py when [global] restart_from_last = true) takes precedence
+    iter_idx += kwargs.get('start_iteration', main_params['global'].get('start_iteration', 0))
 
     # Load local parameters
     task_name = 'select'

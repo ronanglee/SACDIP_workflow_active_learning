@@ -1,5 +1,5 @@
 from pathlib import Path
-import toml, os
+import toml, os, sys
 import numpy as np
 from perqueue import PersistentQueue
 from perqueue.task_classes.task import Task
@@ -37,22 +37,56 @@ if not os.path.isdir(run_path / "labeling"):
 ### Task resources ###
 # resources = "8:1:1:sm3090_devel:1h"
 resources = "10:1:sm3090el9:2d"
-resources2 = "40:1:xeon40el9:25h"
+resources2 = "40:1:xeon40el9:1d"
 # Train_resources = "32:1:a100el9:2d"
-Train_resources = "32:1:sm3090el9_devel:1h"
-Train_after_label_res = "32:1:a100el9:2d"
+Train_resources = "16:1:h200el9:2d"
+Train_after_label_res = "16:1:h200el9:2d"
 Simulation_resources = resources
 Activelearning_resources = resources
 Labeling_resources = resources2
+
+### Starting iteration ###
+# [global] restart_from_last = true: ignore start_iteration and continue after the last iteration whose
+# training finished for every ensemble member (train/iter_<n>/<member>/best_model.model). The first task
+# then trains iter_<n+1>, fine-tuned from iter_<n> (a half-finished iter_<n+1> resumes from its checkpoints
+# via restart_latest). The value is fixed now and passed to every task, so tasks running later do not
+# re-detect it while new iterations finish.
+start_iteration = config["global"].get("start_iteration", 0)
+restart_from_last = config["global"].get("restart_from_last", False)
+if restart_from_last:
+    sys.path.insert(0, str((workflow / "workflow").resolve()))
+    from train import last_successful_iteration
+
+    last = last_successful_iteration(config)
+    if last is None:
+        start_iteration = 0
+        print(f"restart_from_last: no finished training in {run_path / 'train'}, starting a fresh run at iter_0")
+    else:
+        start_iteration = last + 1
+        print(f"restart_from_last: last finished training is train/iter_{last}; "
+              f"the first task trains iter_{start_iteration} (fine-tuned from iter_{last})")
+        # iter_<n+1> is trained on the dataset including the iter_<n> labels: warn if they look incomplete
+        label_dir = run_path / "labeling" / f"iter_{last}"
+        missing = [r for r in config["labeling"].get("runs", {})
+                   if not (label_dir / r / "dft_structures.db").exists()]
+        if missing:
+            print(f"WARNING: {label_dir} has no dft_structures.db for {missing}; "
+                  f"iter_{start_iteration} would be trained without those labels")
+    if start_iteration != config["global"].get("start_iteration", 0):
+        print(f"         ([global] start_iteration = {config['global'].get('start_iteration', 0)} in the config is ignored)")
+    if sys.stdin.isatty() and input("Submit? [y/N] ").strip().lower() != "y":
+        sys.exit("Not submitted")
 
 ### Set Tasks ###
 main_argument_train_init = {"cfg": str(config_file_path), "skip_init_train": config["train"]["skip_init_mace_train"]}
 main_argument_train_after_label = {"cfg": str(config_file_path), "skip_init_train": 'false'}
 main_argument = {"cfg": str(config_file_path)}
+if restart_from_last:
+    for a in (main_argument_train_init, main_argument_train_after_label, main_argument):
+        a["start_iteration"] = start_iteration
 
-# When continuing a run ([global] start_iteration > 0) the first train task is a full fine-tune
+# When continuing a run (start_iteration > 0) the first train task is a full fine-tune
 # of the previous iteration's model: give it enough walltime (Train_after_label_res-like resources)
-start_iteration = config["global"].get("start_iteration", 0)
 Train_init = Task(
     workflow / "workflow/train.py",
     name="Train MLP model" if start_iteration == 0 else f"Train MLP model iter {start_iteration}",
